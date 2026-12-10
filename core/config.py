@@ -1,10 +1,20 @@
 """Validated environment-backed settings; instantiate explicitly in tests."""
+from pathlib import Path
+
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+# Anchor .env to the repository root rather than the process working directory.
+# A bare ".env" is resolved against the CWD, so launching uvicorn from anywhere other
+# than the repo root silently loaded no settings at all - provider keys read as empty
+# and the app reported itself unconfigured while the file sat right there.
+ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
+
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore", case_sensitive=True, validate_assignment=True, enable_decoding=False)
+    # utf-8-sig tolerates a byte-order mark, which Windows editors and
+    # PowerShell's Set-Content -Encoding utf8 both prepend.
+    model_config = SettingsConfigDict(env_file=ENV_FILE, env_file_encoding="utf-8-sig", extra="ignore", case_sensitive=True, validate_assignment=True, enable_decoding=False)
 
     ANTHROPIC_API_KEY: str = ""
     ANTHROPIC_MODEL: str = "claude-sonnet-4-6"
@@ -47,6 +57,8 @@ class Settings(BaseSettings):
     STORE_DESCRIPTION: str = ""
     STORE_CURRENCY: str = "INR"
     STORE_LOCALE: str = "en-IN"
+    GEMINI_API_KEY: str = ""
+    GEMINI_MODEL: str = "gemini-1.5-flash"
     STORE_CHECKOUT_URL: str = ""
     BRAND_VOICE_CAPTIONS_PATH: str = ""
     SMTP_HOST: str = ""
@@ -59,6 +71,10 @@ class Settings(BaseSettings):
     WHATSAPP_APPROVED_TEMPLATE: str = ""
     WHATSAPP_TEMPLATE_LANGUAGE: str = "en"
     INSTAGRAM_POLL_SECONDS: int = 300
+    TELEGRAM_BOT_TOKEN: str = ""
+    TELEGRAM_POLLING_ENABLED: bool = False
+    TELEGRAM_POLL_TENANT_ID: str = ""
+    TELEGRAM_POLL_TIMEOUT_SECONDS: int = 25
     LLM_INPUT_COST_PER_MILLION: float = 0
     LLM_OUTPUT_COST_PER_MILLION: float = 0
     META_GRAPH_API_VERSION: str = "v26.0"

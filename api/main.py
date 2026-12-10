@@ -31,6 +31,7 @@ from api.routes_shopify import router as shopify_router, webhook_router as shopi
 from api.routes_woocommerce import router as woocommerce_router, webhook_router as woocommerce_webhook_router
 from api.routes_admin import router as admin_router
 from api.meta_worker import outbox_worker
+from api.telegram_worker import telegram_polling_worker
 from api.agent_scheduler import agent_scheduler
 from api.webhook_worker import webhook_worker_loop
 from api.routes_auth import router as auth_router
@@ -41,7 +42,7 @@ from api.middleware import RequestSecurityMiddleware, TenantContextMiddleware
 from api.routes_orders import order_expiry_scheduler
 from core.rate_limit import limiter
 from core.config import settings
-from core.llm import LLMUnavailableError, claude_client
+from core.llm import LLMUnavailableError, get_llm_client
 from core.mocks import MockInventoryService
 from core.security import require_seller_access
 from core.logging_redactor import PiiRedactingJsonFormatter, redact_pii
@@ -139,6 +140,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             asyncio.create_task(agent_scheduler(app)),
             asyncio.create_task(webhook_worker_loop(app)),
         ]
+        # Telegram long polling is the development transport: opt-in, because Telegram
+        # refuses getUpdates while a webhook is registered for the same bot.
+        if settings.TELEGRAM_POLLING_ENABLED:
+            tasks.append(asyncio.create_task(telegram_polling_worker(app)))
     logger.info("SellerPilot started (mocks=%s, Claude configured=%s, model=%s).",
                 settings.USE_MOCKS, bool(settings.ANTHROPIC_API_KEY), settings.ANTHROPIC_MODEL)
     try:
@@ -258,8 +263,13 @@ def health_check() -> dict:
         "database_backend": engine.dialect.name,
         "production_database_supported": settings.APP_ENV != "production" or engine.dialect.name == "postgresql",
         "database_healthy": database_ok,
-        "llm_configured": bool(settings.ANTHROPIC_API_KEY),
-        "llm_model": settings.ANTHROPIC_MODEL,
+        # Report the provider the agents actually resolve to. Checking only the
+        # Anthropic key made a working Gemini-only deployment look unconfigured.
+        "llm_configured": bool(settings.ANTHROPIC_API_KEY or settings.GEMINI_API_KEY),
+        "llm_provider": "anthropic" if settings.ANTHROPIC_API_KEY else ("gemini" if settings.GEMINI_API_KEY else "none"),
+        "llm_model": settings.ANTHROPIC_MODEL if settings.ANTHROPIC_API_KEY else settings.GEMINI_MODEL,
+        "anthropic_configured": bool(settings.ANTHROPIC_API_KEY),
+        "gemini_configured": bool(settings.GEMINI_API_KEY),
         "integrations": {
             "meta_webhooks": meta_cloud.webhook_configured,
             "meta_access": bool(tenant_setting("META_ACCESS_TOKEN")),
@@ -308,18 +318,28 @@ def readiness_check() -> dict:
 
 @app.post("/llm/check", tags=["system"])
 def check_llm(_seller: None = Depends(require_seller_access)) -> dict:
-    """Explicit live Claude connectivity check; initiated by a seller, never at startup."""
+    """Explicit live connectivity check against the active provider; never at startup.
+
+    Reports the provider the agents actually use, so a Gemini-only deployment is not
+    told its model is unconfigured.
+    """
+    client = get_llm_client()
     try:
-        return claude_client.check_connection()
+        result = client.check_connection()
     except LLMUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return {"provider": type(client).__name__.replace("Client", "").lower(), **result}
 
 
 @app.get("/llm/status", tags=["system"])
 def llm_status(_seller: None = Depends(require_seller_access)) -> dict:
-    return {"configured": bool(settings.ANTHROPIC_API_KEY), "model": settings.ANTHROPIC_MODEL,
-            "client_ready": claude_client.client_ready,
-            "last_error": claude_client.last_error}
+    client = get_llm_client()
+    return {"provider": type(client).__name__.replace("Client", "").lower(),
+            "configured": bool(client.api_key), "model": client.model,
+            "client_ready": client.client_ready,
+            "last_error": client.last_error,
+            "anthropic_configured": bool(settings.ANTHROPIC_API_KEY),
+            "gemini_configured": bool(settings.GEMINI_API_KEY)}
 
 
 web_dir = Path(__file__).resolve().parent.parent / "web"
